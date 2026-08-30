@@ -1,0 +1,8 @@
+# Allow local users in plugdev to read the Leader Arm vendor-HID interface.
+# Matching the product string avoids changing permissions for the ESP32-S3
+# ROM downloader, which uses the same 303a:1001 USB VID/PID.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", ATTRS{product}=="Leader Arm Sensors", GROUP="plugdev", MODE="0660", TAG+="uaccess"
+
+# PyPI's hidapi Linux wheel uses its libusb backend, which opens the USB
+# device node directly instead of /dev/hidraw*. Grant the same scoped access.
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="1001", ATTR{product}=="Leader Arm Sensors", GROUP="plugdev", MODE="0660", TAG+="uaccess"

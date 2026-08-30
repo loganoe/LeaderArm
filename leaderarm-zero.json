@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "saved_at": "2026-08-04T14:14:16-07:00",
+  "pose": "arm_straight_up",
+  "zero_raw": {
+    "base": 1000,
+    "shoulder": 16,
+    "elbow": 139,
+    "wrist_pitch": 1460,
+    "wrist_roll": 5
+  },
+  "zero_degrees": {
+    "base": 87.890625,
+    "shoulder": 1.40625,
+    "elbow": 12.216796875,
+    "wrist_pitch": 128.3203125,
+    "wrist_roll": 0.439453125
+  },
+  "sources": {
+    "base": "I2C",
+    "shoulder": "I2C",
+    "elbow": "ADC",
+    "wrist_pitch": "ADC",
+    "wrist_roll": "ADC"
+  }
+}
