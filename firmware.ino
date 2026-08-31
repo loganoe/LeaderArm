@@ -26,7 +26,11 @@
 */
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <Wire.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 
 #ifndef ARDUINO_USB_MODE
 #error "This target does not provide an Arduino native USB interface"
@@ -66,7 +70,18 @@ constexpr uint16_t JOYSTICK_FEATURE_MAGIC = 0x4A53;  // Bytes on the wire: "SJ".
 constexpr uint8_t JOYSTICK_FEATURE_VERSION = 1;
 constexpr uint8_t JOYSTICK_FEATURE_REPORT_ID = 8;
 constexpr uint8_t JOYSTICK_FEATURE_SIZE = 10;
+constexpr uint8_t DRIVE_CONFIG_REPORT_ID = 9;
+constexpr uint8_t DRIVE_CONFIG_SIZE = 16;
 constexpr uint8_t SENSOR_DIAGNOSTICS_VERSION = 1;
+constexpr uint8_t ESPNOW_CHANNEL = 1;
+constexpr uint32_t ESPNOW_MAGIC = 0x44554D45UL;  // "DUME"
+constexpr uint8_t ESPNOW_VERSION = 1;
+constexpr uint8_t DRIVE_FLAG_ENABLED = 1U << 0;
+constexpr uint8_t DRIVE_FLAG_DEADMAN = 1U << 1;
+constexpr uint8_t DRIVE_FLAG_INVERT_X = 1U << 2;
+constexpr uint8_t DRIVE_FLAG_INVERT_Y = 1U << 3;
+constexpr uint16_t DRIVE_CONFIG_MAGIC = 0x4344;  // Bytes on wire: "DC".
+constexpr uint8_t DRIVE_CONFIG_VERSION = 1;
 
 enum class AS5600ReadResult : uint8_t {
   OK = 0,
@@ -109,6 +124,36 @@ struct __attribute__((packed)) JoystickFeatureReport {
 static_assert(sizeof(JoystickFeatureReport) == JOYSTICK_FEATURE_SIZE,
               "JoystickFeatureReport has an unexpected size");
 
+// Host-writable HID feature report. Values are persisted in the leader arm's
+// NVS, so teleop behavior follows the arm to whichever computer powers it.
+struct __attribute__((packed)) DriveConfigReport {
+  uint16_t magic;
+  uint8_t version;
+  uint8_t flags;
+  uint16_t deadzonePermille;
+  uint16_t linearMmS;
+  uint16_t angularMradS;
+  uint16_t centerX;
+  uint16_t centerY;
+  uint16_t crc16;
+};
+
+static_assert(sizeof(DriveConfigReport) == DRIVE_CONFIG_SIZE,
+              "DriveConfigReport has an unexpected size");
+
+struct __attribute__((packed)) DirectDrivePacket {
+  uint32_t magic;
+  uint8_t version;
+  uint8_t flags;
+  uint16_t sequence;
+  int16_t linearMmS;
+  int16_t angularMradS;
+  uint16_t crc16;
+};
+
+static_assert(sizeof(DirectDrivePacket) == 14,
+              "DirectDrivePacket wire layout changed");
+
 volatile uint16_t joystickX = 0;
 volatile uint16_t joystickY = 0;
 volatile uint8_t joystickButtons = 0;
@@ -124,6 +169,18 @@ uint16_t encoderClickCount = 0;
 bool joystickButtonRaw = false;
 bool joystickButtonPressed = false;
 uint32_t joystickButtonChangedMs = 0;
+DriveConfigReport driveConfig = {
+    DRIVE_CONFIG_MAGIC, DRIVE_CONFIG_VERSION, DRIVE_FLAG_ENABLED,
+    200,  // 20% deadzone.
+    200,  // 0.2 m/s.
+    1000, // 1.0 rad/s.
+    2048, 2048, 0};
+portMUX_TYPE driveConfigMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool driveConfigDirty = false;
+bool espNowReady = false;
+uint16_t driveSequence = 0;
+const uint8_t ESPNOW_BROADCAST_ADDRESS[6] = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 constexpr uint8_t JOYSTICK_FEATURE_DESCRIPTOR[] = {
     0x06, 0x00, 0xFF,                    // Usage Page: vendor-defined
@@ -134,6 +191,9 @@ constexpr uint8_t JOYSTICK_FEATURE_DESCRIPTOR[] = {
     0x26, 0xFF, 0x00,                    // Logical maximum: 255
     0x75, 0x08,                          // Report size: 8 bits
     0x95, JOYSTICK_FEATURE_SIZE,         // Report count: 10 bytes
+    0xB1, 0x02,                          // Feature: data, variable, absolute
+    0x85, DRIVE_CONFIG_REPORT_ID,        // Report ID
+    0x95, DRIVE_CONFIG_SIZE,             // Report count: 16 bytes
     0xB1, 0x02,                          // Feature: data, variable, absolute
     0xC0                                 // End collection
 };
@@ -196,6 +256,61 @@ uint16_t crc16Ccitt(const uint8_t *data, size_t length) {
   return crc;
 }
 
+bool validDriveConfig(const DriveConfigReport &config) {
+  return config.magic == DRIVE_CONFIG_MAGIC &&
+         config.version == DRIVE_CONFIG_VERSION &&
+         config.deadzonePermille < 1000 && config.linearMmS > 0 &&
+         config.linearMmS <= 2000 && config.angularMradS > 0 &&
+         config.angularMradS <= 10000 && config.centerX > 0 &&
+         config.centerX < 4095 && config.centerY > 0 &&
+         config.centerY < 4095 &&
+         config.crc16 == crc16Ccitt(
+             reinterpret_cast<const uint8_t *>(&config),
+             offsetof(DriveConfigReport, crc16));
+}
+
+DriveConfigReport snapshotDriveConfig() {
+  portENTER_CRITICAL(&driveConfigMux);
+  DriveConfigReport snapshot = driveConfig;
+  portEXIT_CRITICAL(&driveConfigMux);
+  snapshot.crc16 = crc16Ccitt(
+      reinterpret_cast<const uint8_t *>(&snapshot),
+      offsetof(DriveConfigReport, crc16));
+  return snapshot;
+}
+
+void loadDriveConfig() {
+  Preferences preferences;
+  if (!preferences.begin("drive_teleop", true)) return;
+  DriveConfigReport loaded = driveConfig;
+  loaded.flags = preferences.getUChar("flags", loaded.flags);
+  loaded.deadzonePermille = preferences.getUShort("deadzone", loaded.deadzonePermille);
+  loaded.linearMmS = preferences.getUShort("linear", loaded.linearMmS);
+  loaded.angularMradS = preferences.getUShort("angular", loaded.angularMradS);
+  loaded.centerX = preferences.getUShort("center_x", loaded.centerX);
+  loaded.centerY = preferences.getUShort("center_y", loaded.centerY);
+  preferences.end();
+  loaded.crc16 = crc16Ccitt(
+      reinterpret_cast<const uint8_t *>(&loaded),
+      offsetof(DriveConfigReport, crc16));
+  if (validDriveConfig(loaded)) driveConfig = loaded;
+}
+
+void persistDriveConfigIfNeeded() {
+  if (!driveConfigDirty) return;
+  const DriveConfigReport config = snapshotDriveConfig();
+  Preferences preferences;
+  if (!preferences.begin("drive_teleop", false)) return;
+  preferences.putUChar("flags", config.flags);
+  preferences.putUShort("deadzone", config.deadzonePermille);
+  preferences.putUShort("linear", config.linearMmS);
+  preferences.putUShort("angular", config.angularMradS);
+  preferences.putUShort("center_x", config.centerX);
+  preferences.putUShort("center_y", config.centerY);
+  preferences.end();
+  driveConfigDirty = false;
+}
+
 class JoystickFeatureDevice final : public USBHIDDevice {
  public:
   JoystickFeatureDevice() {
@@ -210,9 +325,14 @@ class JoystickFeatureDevice final : public USBHIDDevice {
 
   uint16_t _onGetFeature(uint8_t reportId, uint8_t *buffer,
                          uint16_t length) override {
-    if (reportId != JOYSTICK_FEATURE_REPORT_ID) {
-      return 0;
+    if (reportId == DRIVE_CONFIG_REPORT_ID) {
+      const DriveConfigReport config = snapshotDriveConfig();
+      const uint16_t copyLength =
+          length < sizeof(config) ? length : sizeof(config);
+      memcpy(buffer, &config, copyLength);
+      return copyLength;
     }
+    if (reportId != JOYSTICK_FEATURE_REPORT_ID) return 0;
 
     JoystickFeatureReport report = {};
     report.magic = JOYSTICK_FEATURE_MAGIC;
@@ -230,6 +350,19 @@ class JoystickFeatureDevice final : public USBHIDDevice {
         length < sizeof(report) ? length : sizeof(report);
     memcpy(buffer, &report, copyLength);
     return copyLength;
+  }
+
+  void _onSetFeature(uint8_t reportId, const uint8_t *buffer,
+                     uint16_t length) override {
+    if (reportId != DRIVE_CONFIG_REPORT_ID ||
+        length != sizeof(DriveConfigReport)) return;
+    DriveConfigReport config;
+    memcpy(&config, buffer, sizeof(config));
+    if (!validDriveConfig(config)) return;
+    portENTER_CRITICAL(&driveConfigMux);
+    driveConfig = config;
+    portEXIT_CRITICAL(&driveConfigMux);
+    driveConfigDirty = true;
   }
 };
 
@@ -341,6 +474,69 @@ void fillAndSendReport() {
   hid.write(reinterpret_cast<const uint8_t *>(&report), sizeof(report));
 }
 
+float normalizeJoystickAxis(uint16_t raw, uint16_t center) {
+  if (raw >= center) {
+    return static_cast<float>(raw - center) / (4095.0f - center);
+  }
+  return static_cast<float>(static_cast<int32_t>(raw) - center) / center;
+}
+
+float applyDeadzone(float value, float deadzone) {
+  const float magnitude = fabsf(value);
+  if (magnitude <= deadzone) return 0.0f;
+  const float scaled = constrain((magnitude - deadzone) / (1.0f - deadzone),
+                                 0.0f, 1.0f);
+  return value < 0.0f ? -scaled : scaled;
+}
+
+void sendDirectDriveCommand() {
+  if (!espNowReady) return;
+  const DriveConfigReport config = snapshotDriveConfig();
+  float x = normalizeJoystickAxis(joystickX, config.centerX);
+  float y = normalizeJoystickAxis(joystickY, config.centerY);
+  if (config.flags & DRIVE_FLAG_INVERT_X) x = -x;
+  if (config.flags & DRIVE_FLAG_INVERT_Y) y = -y;
+  const float deadzone = config.deadzonePermille * 0.001f;
+  x = applyDeadzone(constrain(x, -1.0f, 1.0f), deadzone);
+  y = applyDeadzone(constrain(y, -1.0f, 1.0f), deadzone);
+  const float magnitude = sqrtf(x * x + y * y);
+  if (magnitude > 1.0f) {
+    x /= magnitude;
+    y /= magnitude;
+  }
+
+  const bool deadmanReleased =
+      (config.flags & DRIVE_FLAG_DEADMAN) && !joystickButtonPressed;
+  if (deadmanReleased) x = y = 0.0f;
+
+  DirectDrivePacket packet = {};
+  packet.magic = ESPNOW_MAGIC;
+  packet.version = ESPNOW_VERSION;
+  packet.flags =
+      (config.flags & DRIVE_FLAG_ENABLED) ? DRIVE_FLAG_ENABLED : 0;
+  packet.sequence = driveSequence++;
+  packet.linearMmS = static_cast<int16_t>(lroundf(x * config.linearMmS));
+  packet.angularMradS =
+      static_cast<int16_t>(lroundf(-y * config.angularMradS));
+  packet.crc16 = crc16Ccitt(
+      reinterpret_cast<const uint8_t *>(&packet),
+      offsetof(DirectDrivePacket, crc16));
+  esp_now_send(ESPNOW_BROADCAST_ADDRESS,
+               reinterpret_cast<const uint8_t *>(&packet), sizeof(packet));
+}
+
+void setupEspNow() {
+  WiFi.mode(WIFI_STA);
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) return;
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, ESPNOW_BROADCAST_ADDRESS, sizeof(peer.peer_addr));
+  peer.channel = ESPNOW_CHANNEL;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  espNowReady = esp_now_add_peer(&peer) == ESP_OK;
+}
+
 }  // namespace
 
 void setup() {
@@ -352,6 +548,8 @@ void setup() {
   USB.serialNumber("LEADERARM-001");
   hid.begin();
   USB.begin();
+  loadDriveConfig();
+  setupEspNow();
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
   Wire.setTimeOut(20);
@@ -393,6 +591,8 @@ void loop() {
       nextReportUs = now + REPORT_INTERVAL_US;
     }
     fillAndSendReport();
+    sendDirectDriveCommand();
   }
+  persistDriveConfigIfNeeded();
   delay(1);
 }
